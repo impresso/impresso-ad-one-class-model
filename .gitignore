@@ -54,3 +54,5 @@ cross-validation-cleaning/*
 # evaluate_model.py prediction dumps
 ads_predictions.jsonl
 non_ads_predictions.jsonl
+
+CLAUDE.md
