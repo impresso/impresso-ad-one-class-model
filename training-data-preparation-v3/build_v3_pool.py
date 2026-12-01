@@ -2,19 +2,32 @@
 """Build the v3 candidate pool: v2 data with the original v1 3800+3800 swapped for the
 cleaned v1 set, plus the human annotations v2 did not use (sheets 4, CV, SC).
 
-Run from the repo root:
-    python training-data-preparation-v3/build_v3_pool.py
+Run from the repo root (needs the S3 keys in .env for the OCR-quality step and
+OPENAI_API_KEY in .env for the relabelling step):
+    .venv/bin/python training-data-preparation-v3/build_v3_pool.py               # with relabelling
+    .venv/bin/python training-data-preparation-v3/build_v3_pool.py --no-relabel  # without
 
 Writes training-data-preparation-v3/v3_pool_{ads,non_ads}.jsonl (each row has a "source"
 field) and prints a summary plus every duplicate / label conflict found.
 The v1/v2 test set (100 + 100, the same files in both versions) is included in the pool.
 """
+import argparse
+import bz2
 import collections
+import hashlib
+import time
 import csv
 import json
+import os
 import random
+import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import boto3
+import requests
+from dotenv import load_dotenv
 
 HERE = Path(__file__).resolve().parent
 V1 = Path("training-data/v1")
@@ -32,6 +45,47 @@ ORIG_V1_COMMIT = "db1e738"
 MIN_MEAN, MIN_SD, MIN_RANGE = 20, 2.5, (15, 25)
 MAX_MEAN, MAX_SD, MAX_RANGE = 400, 25, (350, 450)
 
+# impresso OCR quality scores (one file per newspaper-year); rows below the threshold are dropped,
+# rows without a score are kept. Scores are cached locally so re-runs don't hit S3 again.
+OCRQA_BUCKET, OCRQA_PREFIX = "42-processed-data-final", "ocrqa/ocrqa-ocrqa-wp_v1.0.6_v1-0-1"
+OCRQA_MIN = 0.5
+OCRQA_CACHE = HERE / "ocrqa_scores.json"
+
+# relabelling with OpenAI under the official ann_ads_public_notices definition. Ground truth is kept:
+# human annotations and impresso's own ad labels (cleaned-v1 ads, v2 impresso ads). Only labels that
+# came from the v1 model / v2 OpenAI agreement (v2-agree) or from topic selection (cleaned-v1 non-ads)
+# are sent.
+# The new label replaces the old one. Answers are cached, so re-runs cost nothing.
+RELABEL_MODEL = "gpt-6-luna"
+def needs_relabel(r):
+    return r["source"] == "v2-agree" or (r["source"] == "v1-clean" and r["label"] == "non-ad")
+RELABEL_CACHE = HERE / "relabel_cache.json"
+RELABEL_CHANGES = HERE / "relabel_changes.jsonl"
+# same as v2's openai_compare_ad_classification.py, with the official definition of ads added
+RELABEL_INSTRUCTIONS = (
+    "You classify historical newspaper texts into one of two labels only: "
+    "'ad' or 'non-ad'. "
+    "Return 'ad' if the text is any form of advertisement, commercial notice, "
+    "classified ad, service offer, product offer, recruitment ad, auction ad, "
+    "or promotional notice, or any other content placed or paid for by a party other than "
+    "the newspaper, or a formal notice required by law or convention. This includes: "
+    "death, birth and marriage announcements placed by families or institutions; "
+    "auction, tender, bankruptcy and other legal notices; court summons and "
+    "government-mandated public notices; cinema and event advertisements. "
+    "Ask: is there an identifiable external sender who is not a journalist, and is "
+    "publication likely paid for or legally required? If yes, return 'ad'. "
+    "Return 'non-ad' for obituaries or necrologies written by the editorial team, "
+    "government-produced recurring informational tables, recurring programme listings, "
+    "and everything else. "
+    "Use only the provided text. Do not explain your answer."
+)
+RELABEL_SCHEMA = {
+    "type": "object",
+    "properties": {"classification": {"type": "string", "enum": ["ad", "non-ad"]}},
+    "required": ["classification"],
+    "additionalProperties": False,
+}
+
 # when the same id appears with different labels, the earlier source in this list wins
 PRIORITY = ["sheet-4", "sheet-CV", "sheet-SC", "v2-human", "v1v2-test", "v1-clean", "v1-orig-tune", "v2-agree", "v2-impresso-ads"]
 
@@ -44,6 +98,93 @@ def jsonl(path):
 def git_ids(path):
     out = subprocess.run(["git", "show", f"{ORIG_V1_COMMIT}:{path}"], capture_output=True, text=True, check=True).stdout
     return {json.loads(l)["id"] for l in out.splitlines() if l.strip()}
+
+
+def ocrqa_scores(ids):
+    """Return {id: ocrqa score} for the given ids, from the local cache or S3."""
+    cache = json.loads(OCRQA_CACHE.read_text()) if OCRQA_CACHE.exists() else {"files_done": [], "scores": {}}
+    groups = {re.match(r"(.+)-(\d{4})-\d{2}-\d{2}-", i).group(1, 2) for i in ids}
+    todo = [g for g in groups if f"{g[0]}-{g[1]}" not in cache["files_done"]]
+    if todo:
+        load_dotenv(HERE.parent / ".env")
+        s3 = boto3.client("s3", aws_access_key_id=os.environ["SE_ACCESS_KEY"],
+                          aws_secret_access_key=os.environ["SE_SECRET_KEY"], endpoint_url=os.environ["SE_HOST_URL"])
+        wanted = set(ids)
+
+        def fetch(g):
+            key = f"{OCRQA_PREFIX}/{g[0]}/{g[0]}-{g[1]}.jsonl.bz2"
+            try:
+                data = bz2.decompress(s3.get_object(Bucket=OCRQA_BUCKET, Key=key)["Body"].read()).decode("utf-8")
+            except s3.exceptions.NoSuchKey:
+                return g, {}
+            found = {}
+            for line in data.splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    if row.get("ci_id") in wanted and row.get("ocrqa") is not None:
+                        found[row["ci_id"]] = row["ocrqa"]
+            return g, found
+
+        print(f"Fetching OCR quality scores for {len(todo)} newspaper-years from S3 ...")
+        with ThreadPoolExecutor(16) as pool:
+            for g, found in pool.map(fetch, todo):
+                cache["scores"].update(found)
+                cache["files_done"].append(f"{g[0]}-{g[1]}")
+        OCRQA_CACHE.write_text(json.dumps(cache))
+    return {i: cache["scores"][i] for i in ids if i in cache["scores"]}
+
+
+def relabel(rows):
+    """Return {id: 'ad'|'non-ad'} from RELABEL_MODEL for the given rows (cached), plus token usage."""
+    key = hashlib.sha256((RELABEL_MODEL + RELABEL_INSTRUCTIONS).encode()).hexdigest()[:12]
+    cache = json.loads(RELABEL_CACHE.read_text()) if RELABEL_CACHE.exists() else {}
+    done = cache.setdefault(key, {})
+    todo = [r for r in rows if r["id"] not in done]
+    if todo:
+        load_dotenv(HERE.parent / ".env")
+        headers = {"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}", "Content-Type": "application/json"}
+
+        def classify(r):
+            payload = {
+                "model": RELABEL_MODEL,
+                "store": False,
+                "instructions": RELABEL_INSTRUCTIONS,
+                "input": f"Classify this text:\n\n{r['ft']}",
+                "max_output_tokens": 64,
+                "reasoning": {"effort": "none"},  # answer directly; reasoning would eat the output budget
+                "text": {"format": {"type": "json_schema", "name": "ad_classification_result",
+                                    "strict": True, "schema": RELABEL_SCHEMA}},
+            }
+            for attempt in range(8):
+                try:
+                    resp = requests.post("https://api.openai.com/v1/responses", headers=headers, json=payload, timeout=60)
+                    if resp.status_code in (408, 409, 429, 500, 502, 503, 504):
+                        raise RuntimeError(f"retryable {resp.status_code}")
+                    if resp.status_code != 200:  # other errors won't go away by retrying
+                        print(f"  {r['id']}: HTTP {resp.status_code} {resp.text[:200]}")
+                        return r["id"], None
+                    out = resp.json()
+                    text = "".join(c["text"] for o in out["output"] if o.get("type") == "message"
+                                   for c in o["content"] if c.get("type") == "output_text")
+                    usage = out.get("usage", {})
+                    return r["id"], {"label": json.loads(text)["classification"],
+                                     "in": usage.get("input_tokens", 0), "out": usage.get("output_tokens", 0)}
+                except (requests.RequestException, RuntimeError, ValueError, KeyError) as e:
+                    if attempt == 7:
+                        print(f"  giving up on {r['id']}: {e}")
+                        return r["id"], None
+                    time.sleep(2 ** attempt)
+
+        print(f"Relabelling {len(todo)} rows with {RELABEL_MODEL} ...")
+        with ThreadPoolExecutor(16) as pool:
+            for n, (i, res) in enumerate(pool.map(classify, todo), 1):
+                if res:
+                    done[i] = res
+                if n % 500 == 0:
+                    RELABEL_CACHE.write_text(json.dumps(cache))
+                    print(f"  {n}/{len(todo)}")
+        RELABEL_CACHE.write_text(json.dumps(cache))
+    return {r["id"]: done[r["id"]] for r in rows if r["id"] in done}
 
 
 def sheet_rows(path):
@@ -70,6 +211,11 @@ def load_sheet(name):
 
 
 def main():
+    p = argparse.ArgumentParser(description="Build the v3 candidate pool.")
+    p.add_argument("--no-relabel", dest="relabel", action="store_false",
+                   help=f"Skip the {RELABEL_MODEL} relabelling step (gives the pool without it)")
+    args = p.parse_args()
+
     orig_v1 = git_ids("fine-tuning-data/ads_3800_finetuning.jsonl") | git_ids("fine-tuning-data/non_ads_3800_finetuning.jsonl")
     # original hand-annotated v1 tuning set (100 + 100), carried into v2's tuning set
     orig_v1_tune = git_ids("fine-tuning-data/ads_100_for_hyperparameters.jsonl") | git_ids("fine-tuning-data/non_ads_100_for_hyperparameters.jsonl")
@@ -173,11 +319,59 @@ def main():
             removed.add(id(other))
     final = [r for r in final if id(r) not in removed]
 
-    # balance the classes: randomly drop the surplus from the larger class
+    # OCR quality: drop rows whose impresso OCR score is below OCRQA_MIN; keep rows without a score
+    scores = ocrqa_scores([r["id"] for r in final])
+    low_ocr = collections.Counter((r["source"], r["label"]) for r in final if r["id"] in scores and scores[r["id"]] < OCRQA_MIN)
+    no_score = collections.Counter(r["label"] for r in final if r["id"] not in scores)
+    final = [r for r in final if not (r["id"] in scores and scores[r["id"]] < OCRQA_MIN)]
+
+    # letter ratio: drop rows with more than twice as many non-letter characters as letters
+    # (whitespace not counted); catches OCR junk that the OCR score misses
+    def junk(text):
+        letters = sum(c.isalpha() for c in text)
+        others = sum(1 for c in text if not c.isalpha() and not c.isspace())
+        return others > 2 * letters
+    low_letters = collections.Counter((r["source"], r["label"]) for r in final if junk(r["ft"]))
+    final = [r for r in final if not junk(r["ft"])]
+
+    # ground truth = human annotations + impresso's own ad labels; marked before relabelling,
+    # so rows whose label is changed by the relabelling are never counted as ground truth
+    for r in final:
+        r["ground_truth"] = not needs_relabel(r)
+
+    # relabel non-ground-truth rows with OpenAI under the official definition of ads
+    flips, usage = collections.Counter(), {"in": 0, "out": 0, "rows": 0}
+    if args.relabel:
+        results = relabel([r for r in final if needs_relabel(r)])
+        changed = []
+        for r in final:
+            res = results.get(r["id"])
+            if not res:
+                continue
+            usage["in"] += res["in"]
+            usage["out"] += res["out"]
+            usage["rows"] += 1
+            if res["label"] != r["label"]:
+                flips[(r["source"], f"{r['label']} -> {res['label']}")] += 1
+                changed.append(dict(id=r["id"], source=r["source"], old=r["label"], new=res["label"], ft=r["ft"]))
+                r["label"] = res["label"]
+        with open(RELABEL_CHANGES, "w", encoding="utf-8") as f:
+            for c in changed:
+                f.write(json.dumps(c, ensure_ascii=False) + "\n")
+
+    # balance the classes: drop the surplus from the larger class, taking random non-ground-truth
+    # rows first; ground truth (human labels, impresso ads) is only touched if that isn't enough
     ads = sorted((r for r in final if r["label"] == "ad"), key=lambda r: r["id"])
     non = sorted((r for r in final if r["label"] == "non-ad"), key=lambda r: r["id"])
     bigger, smaller = (ads, non) if len(ads) > len(non) else (non, ads)
-    surplus = random.Random(42).sample(bigger, len(bigger) - len(smaller))
+    n_drop = len(bigger) - len(smaller)
+    rng = random.Random(42)
+    other = [r for r in bigger if not r["ground_truth"]]
+    truth = [r for r in bigger if r["ground_truth"]]
+    surplus = rng.sample(other, min(n_drop, len(other)))
+    if n_drop > len(other):
+        print(f"WARNING: removing {n_drop - len(other)} ground-truth rows to balance the classes")
+        surplus += rng.sample(truth, n_drop - len(other))
     print("Removed to balance classes:", dict(collections.Counter(r["source"] for r in surplus)))
     surplus_ids = {id(r) for r in surplus}
     final = [r for r in final if id(r) not in surplus_ids]
@@ -190,6 +384,12 @@ def main():
     print("Dropped:", dict(dropped))
     print("Removed as too short:", dict(too_short), "total", sum(too_short.values()))
     print("Truncated to max length:", dict(truncated), "total", sum(truncated.values()))
+    print(f"Removed for OCR quality < {OCRQA_MIN}:", dict(low_ocr), "total", sum(low_ocr.values()))
+    print("Kept without an OCR score:", dict(no_score))
+    print("Removed for non-letters > 2x letters:", dict(low_letters), "total", sum(low_letters.values()))
+    if args.relabel:
+        print(f"Relabelled with {RELABEL_MODEL}: {usage['rows']} rows, tokens in {usage['in']} / out {usage['out']}")
+        print("Label changes:", dict(flips), "total", sum(flips.values()), f"(listed in {RELABEL_CHANGES.name})")
     print("Same-id duplicates, same label (kept first):", dict(dup_same))
     print("Same-id duplicates, CONFLICTING label (kept first):", dict(dup_conflict))
     for c in conflicts:
